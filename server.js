@@ -4,8 +4,29 @@ const sqlite3 = require('sqlite3').verbose();
 const bcrypt = require('bcryptjs');
 const jwt = require('jsonwebtoken');
 const dotenv = require('dotenv');
+const fs = require('fs');
 
 dotenv.config();
+
+// Helper to calculate expiry date string (YYYY-MM-DD)
+function getExpiryDateString(shelfLifeDays) {
+  const date = new Date();
+  date.setDate(date.getDate() + shelfLifeDays);
+  const yyyy = date.getFullYear();
+  const mm = String(date.getMonth() + 1).padStart(2, '0');
+  const dd = String(date.getDate()).padStart(2, '0');
+  return `${yyyy}-${mm}-${dd}`;
+}
+
+// Clean old database if exists to ensure schema is correct
+if (fs.existsSync('./food_inventory.db')) {
+  try {
+    fs.unlinkSync('./food_inventory.db');
+    console.log('Cleaned old database file');
+  } catch (err) {
+    console.warn('Failed to delete old database:', err.message);
+  }
+}
 
 const app = express();
 const PORT = process.env.PORT || 5000;
@@ -37,18 +58,47 @@ function initializeDatabase() {
     )
   `);
 
-  // Food items table
+  // Food items table (REMOVED UNIQUE FROM BARCODE)
   db.run(`
     CREATE TABLE IF NOT EXISTS food_items (
       id INTEGER PRIMARY KEY AUTOINCREMENT,
       user_id INTEGER NOT NULL,
       name TEXT NOT NULL,
-      barcode TEXT UNIQUE NOT NULL,
+      barcode TEXT NOT NULL,
       expiry_date TEXT NOT NULL,
       created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
       FOREIGN KEY (user_id) REFERENCES users (id)
     )
   `);
+
+  // Product Library table for auto-lookup
+  db.run(`
+    CREATE TABLE IF NOT EXISTS product_library (
+      barcode TEXT PRIMARY KEY,
+      name TEXT NOT NULL,
+      shelf_life_days INTEGER NOT NULL
+    )
+  `, (err) => {
+    if (!err) {
+      // Prepopulate Product Library
+      const libraryItems = [
+        { barcode: '8901234567890', name: 'Greek Yogurt (Expiring Soon)', shelf_life_days: 1 },
+        { barcode: '5412345678901', name: 'Almond Milk (Fresh)', shelf_life_days: 5 },
+        { barcode: '7623456789012', name: 'Fresh Salmon (Expired)', shelf_life_days: -1 },
+        { barcode: '6034567890123', name: 'Organic Eggs', shelf_life_days: 14 },
+        { barcode: '8145678901234', name: 'Sourdough Bread (Expiring in 2 days)', shelf_life_days: 2 },
+        { barcode: '9256789012345', name: 'Cheddar Cheese', shelf_life_days: 30 },
+        { barcode: '12345', name: 'Expired Milk', shelf_life_days: -2 }
+      ];
+
+      libraryItems.forEach(item => {
+        db.run(
+          'INSERT OR IGNORE INTO product_library (barcode, name, shelf_life_days) VALUES (?, ?, ?)',
+          [item.barcode, item.name, item.shelf_life_days]
+        );
+      });
+    }
+  });
 
   // Insert demo user if not exists
   const demoPassword = bcrypt.hashSync('password', 10);
@@ -68,19 +118,19 @@ function initializeDatabase() {
 // Insert demo food items
 function insertDemoItems() {
   const items = [
-    { name: 'Greek Yogurt', barcode: '8901234567890', expiry: '2026-07-05' },
-    { name: 'Almond Milk', barcode: '5412345678901', expiry: '2026-07-10' },
-    { name: 'Fresh Salmon', barcode: '7623456789012', expiry: '2026-07-01' },
-    { name: 'Organic Eggs', barcode: '6034567890123', expiry: '2026-07-12' },
-    { name: 'Sourdough Bread', barcode: '8145678901234', expiry: '2026-07-04' },
-    { name: 'Cheddar Cheese', barcode: '9256789012345', expiry: '2026-07-20' },
+    { name: 'Greek Yogurt (Expiring Soon)', barcode: '8901234567890', expiry: getExpiryDateString(1) },
+    { name: 'Almond Milk (Fresh)', barcode: '5412345678901', expiry: getExpiryDateString(5) },
+    { name: 'Fresh Salmon (Expired)', barcode: '7623456789012', expiry: getExpiryDateString(-1) },
+    { name: 'Organic Eggs', barcode: '6034567890123', expiry: getExpiryDateString(14) },
+    { name: 'Sourdough Bread (Expiring in 2 days)', barcode: '8145678901234', expiry: getExpiryDateString(2) },
+    { name: 'Cheddar Cheese', barcode: '9256789012345', expiry: getExpiryDateString(30) },
   ];
 
   db.get('SELECT id FROM users WHERE username = ?', ['demo'], (err, user) => {
     if (user) {
       items.forEach(item => {
         db.run(
-          'INSERT OR IGNORE INTO food_items (user_id, name, barcode, expiry_date) VALUES (?, ?, ?, ?)',
+          'INSERT INTO food_items (user_id, name, barcode, expiry_date) VALUES (?, ?, ?, ?)',
           [user.id, item.name, item.barcode, item.expiry]
         );
       });
@@ -205,10 +255,7 @@ app.post('/api/food-items', authenticateToken, (req, res) => {
     [userId, name, barcode, expiry_date],
     function(err) {
       if (err) {
-        if (err.message.includes('UNIQUE')) {
-          return res.status(400).json({ error: 'Barcode already exists' });
-        }
-        return res.status(500).json({ error: 'Database error' });
+        return res.status(500).json({ error: 'Database error: ' + err.message });
       }
 
       const today = new Date();
@@ -216,6 +263,12 @@ app.post('/api/food-items', authenticateToken, (req, res) => {
       const expiry = new Date(expiry_date);
       expiry.setHours(0, 0, 0, 0);
       const daysUntil = Math.ceil((expiry - today) / (1000 * 60 * 60 * 24));
+
+      // Learn this barcode for the product library
+      db.run(
+        'INSERT OR IGNORE INTO product_library (barcode, name, shelf_life_days) VALUES (?, ?, ?)',
+        [barcode, name, daysUntil > 0 ? daysUntil : 7]
+      );
 
       res.status(201).json({
         id: this.lastID,
@@ -226,6 +279,59 @@ app.post('/api/food-items', authenticateToken, (req, res) => {
       });
     }
   );
+});
+
+// Scan barcode and automatically add to inventory
+app.post('/api/food-items/scan', authenticateToken, (req, res) => {
+  const { barcode } = req.body;
+  const userId = req.user.id;
+
+  if (!barcode) {
+    return res.status(400).json({ error: 'Barcode is required' });
+  }
+
+  // Look up in product library
+  db.get('SELECT * FROM product_library WHERE barcode = ?', [barcode], (err, product) => {
+    if (err) {
+      return res.status(500).json({ error: 'Database error' });
+    }
+
+    if (!product) {
+      // Product unknown
+      return res.json({ added: false, barcode, message: 'Product unknown. Please enter details manually.' });
+    }
+
+    // Product found! Calculate expiry date (today + shelf_life_days)
+    const expiryDate = getExpiryDateString(product.shelf_life_days);
+
+    db.run(
+      'INSERT INTO food_items (user_id, name, barcode, expiry_date) VALUES (?, ?, ?, ?)',
+      [userId, product.name, barcode, expiryDate],
+      function(insertErr) {
+        if (insertErr) {
+          return res.status(500).json({ error: 'Database error: ' + insertErr.message });
+        }
+
+        // Calculate daysUntil
+        const today = new Date();
+        today.setHours(0, 0, 0, 0);
+        const expiry = new Date(expiryDate);
+        expiry.setHours(0, 0, 0, 0);
+        const daysUntil = Math.ceil((expiry - today) / (1000 * 60 * 60 * 24));
+
+        res.status(201).json({
+          added: true,
+          item: {
+            id: this.lastID,
+            name: product.name,
+            barcode: barcode,
+            expiry_date: expiryDate,
+            daysUntil: daysUntil
+          }
+        });
+      }
+    );
+  });
 });
 
 // Update food item

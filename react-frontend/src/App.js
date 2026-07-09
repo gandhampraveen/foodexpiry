@@ -13,7 +13,7 @@ function App() {
   const [expiryInput, setExpiryInput] = useState('');
   const [scanResult, setScanResult] = useState(null);
 
-  const API_URL = 'http://localhost:5101';
+  const API_URL = 'http://localhost:5000';
 
   // Login handler
   const handleLogin = async (e) => {
@@ -112,23 +112,67 @@ function App() {
     if (window.Notification && Notification.permission !== 'granted') {
       Notification.requestPermission();
     }
+
+    // Suppress benign play() interruption errors from html5-qrcode
+    const handleRejection = (event) => {
+      if (event.reason && (
+        (event.reason.message && event.reason.message.includes('play() request was interrupted')) ||
+        (event.reason.name === 'AbortError' && event.reason.message && event.reason.message.includes('play'))
+      )) {
+        event.preventDefault();
+        console.warn('Suppressed benign play() interruption promise rejection:', event.reason);
+      }
+    };
+    const handleError = (event) => {
+      if ((event.error && event.error.message && event.error.message.includes('play() request was interrupted')) ||
+          (event.message && event.message.includes('play() request was interrupted'))) {
+        event.preventDefault();
+        console.warn('Suppressed play interruption error:', event.error || event.message);
+      }
+    };
+    window.addEventListener('unhandledrejection', handleRejection);
+    window.addEventListener('error', handleError);
+    return () => {
+      window.removeEventListener('unhandledrejection', handleRejection);
+      window.removeEventListener('error', handleError);
+    };
   }, []);
 
-  const handleScannedItem = (item) => {
-    if (!item) {
-      setScanResult({ message: 'No food item found for scanned barcode', type: 'error' });
-      return;
+  const handleScannedItem = (result) => {
+    if (!result) return;
+
+    if (result.added && result.item) {
+      const item = result.item;
+      setScanResult({
+        message: `Scanned & Added: ${item.name} (Expires: ${item.expiry_date}, ${item.daysUntil}d remaining)`,
+        type: item.daysUntil <= 2 ? 'warning' : 'success',
+        item,
+      });
+      // Refresh the foods list to show the newly added item immediately
+      const token = user?.token || localStorage.getItem('token');
+      if (token) fetchFoods(token);
+    } else {
+      // Unknown barcode
+      setScanResult({
+        message: `Scanned barcode: "${result.barcode}" (unknown). Please type food name and select expiry date below to add it.`,
+        type: 'error',
+      });
+      setBarcodeInput(result.barcode || '');
+      setName('');
+      // Set a default expiry of today + 7 days
+      const defaultExp = new Date();
+      defaultExp.setDate(defaultExp.getDate() + 7);
+      const yyyy = defaultExp.getFullYear();
+      const mm = String(defaultExp.getMonth() + 1).padStart(2, '0');
+      const dd = String(defaultExp.getDate()).padStart(2, '0');
+      setExpiryInput(`${yyyy}-${mm}-${dd}`);
+
+      // Focus the name input
+      setTimeout(() => {
+        const nameInput = document.getElementById('food-name-input');
+        if (nameInput) nameInput.focus();
+      }, 100);
     }
-
-    setScanResult({
-      message: `${item.name} expires on ${item.expiry_date} (${item.daysUntil} day(s))`,
-      type: item.daysUntil <= 2 ? 'warning' : 'success',
-      item,
-    });
-
-    setName(item.name || '');
-    setBarcodeInput(item.barcode || '');
-    setExpiryInput(item.expiry_date || '');
   };
 
   return (
@@ -198,9 +242,9 @@ function App() {
             <h3>Your Foods</h3>
 
             <form className="add-food" onSubmit={handleAddFood}>
-              <input value={name} onChange={e=>setName(e.target.value)} placeholder="Food name" />
-              <input value={barcodeInput} onChange={e=>setBarcodeInput(e.target.value)} placeholder="Barcode" />
-              <input type="date" value={expiryInput} onChange={e=>setExpiryInput(e.target.value)} />
+              <input id="food-name-input" value={name} onChange={e=>setName(e.target.value)} placeholder="Food name" required />
+              <input id="food-barcode-input" value={barcodeInput} onChange={e=>setBarcodeInput(e.target.value)} placeholder="Barcode" required />
+              <input id="food-expiry-input" type="date" value={expiryInput} onChange={e=>setExpiryInput(e.target.value)} required />
               <button type="submit">Add Food</button>
             </form>
 
